@@ -49,7 +49,7 @@ permissions:
 jobs:
   review:
     if: github.event.workflow_run.conclusion == 'success'
-    uses: microsoft/BC-ALReviewAgent/.github/workflows/review.yml@<pinned-sha>
+    uses: DigiaBC/DGA-BC-ALAgents/.github/workflows/review.yml@<pinned-sha>
     with:
       target_repo: ${{ github.repository }}
       engine_ref: <pinned-sha>          # keep in sync with the uses: SHA
@@ -82,10 +82,29 @@ check out the same engine version.
 | `target_repo` | caller repo | `owner/repo` to review and comment on. |
 | `engine_ref` | `main` | Ref of this engine repo to check out for scripts. Pin it. |
 | `config_path` | *(empty)* | Path to the consumer's `bcquality.config.yaml`, relative to the target repo root. Empty uses the engine default. |
+| `review_path_spec` | *(empty)* | Semicolon-separated Git pathspecs that scope the diff before model execution. |
+| `review_drafts` | `false` | Review draft pull requests when enabled. |
+| `required_label` | *(empty)* | Optional label required before review starts (for example, `ai-review`). |
 | `pr_number` / `head_sha` / `base_ref` | *(empty)* | Explicit PR coordinates; bypasses `workflow_run` resolution. |
 | `minimum_severity` | `Medium` | Lowest severity to report (`Critical`/`High`/`Medium`/`Low`). |
 | `copilot_model` | `gpt-5.6-sol` | Root model for final self-review and consolidation; consumers may override it. |
 | `copilot_leaf_model` | `gpt-5.6-luna` | Model for isolated review leaves; consumers may override it. |
+| `leaf_execution` | `parallel` | Uses bounded parallel leaf execution; set `serial` for strict one-at-a-time budget enforcement. |
+| `max_leaf_concurrency` | `4` | Maximum simultaneous leaves in parallel mode. |
+| `auto_select_skills` | `true` | Skips feature-gated leaves when changed AL files contain no relevant signal. |
+| `max_total_tokens` | `0` | Stops launching additional leaves once completed leaves reach the token budget; zero is unlimited. |
+| `max_ai_credits` | `0` | Stops launching additional leaves once completed leaves reach the AI-credit budget; zero is unlimited. |
+
+The token and AI-credit limits are launch budgets, not provider-side hard
+limits. Leaves that are already running finish, so parallel execution can
+exceed a configured limit by the current batch. Root consolidation still runs
+to preserve a useful partial review. Budget-omitted leaves are reported as
+configured skips, and the run manifest remains `partial`.
+
+The reusable workflow cancels an older in-progress review for the same pull
+request. It also ignores drafts by default. Use `required_label: ai-review` to
+make review explicitly opt-in, and pin both `uses:` and `engine_ref` to the same
+immutable Digia commit SHA in production.
 
 BCQuality policy (`bcquality_repo`, `bcquality_ref`, `enabled_layers`,
 `disabled_skills`, `knowledge_allow`, `knowledge_deny`) and reviewer behaviour

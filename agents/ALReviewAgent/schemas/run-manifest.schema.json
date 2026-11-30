@@ -26,7 +26,7 @@
       "additionalProperties": false,
       "required": ["repository", "commit", "agent_version"],
       "properties": {
-        "repository": { "const": "microsoft/BC-ALAgents" },
+        "repository": { "const": "DigiaBC/DGA-BC-ALAgents" },
         "commit": { "type": ["string", "null"], "pattern": "^[a-fA-F0-9]{40}$" },
         "agent_version": { "type": "string", "minLength": 1 }
       }
@@ -49,10 +49,14 @@
         "leaf_model",
         "leaf_execution",
         "max_leaf_concurrency",
+        "auto_select_skills",
+        "max_total_tokens",
+        "max_ai_credits",
         "cli_timeout_minutes",
         "minimum_severity",
         "agent_minimum_severity",
-        "review_source"
+        "review_source",
+        "review_path_spec"
       ],
       "properties": {
         "copilot_cli_version": { "type": "string", "pattern": "^(?:0|[1-9]\\d*)\\.(?:0|[1-9]\\d*)\\.(?:0|[1-9]\\d*)(?:-(?:0|[1-9]\\d*))?$" },
@@ -60,22 +64,31 @@
         "leaf_model": { "type": "string", "minLength": 1 },
         "leaf_execution": { "enum": ["serial", "parallel"] },
         "max_leaf_concurrency": { "type": "integer", "minimum": 1 },
+        "auto_select_skills": { "type": "boolean" },
+        "max_total_tokens": { "type": "integer", "minimum": 0 },
+        "max_ai_credits": { "type": "number", "minimum": 0 },
         "cli_timeout_minutes": { "type": "integer", "minimum": 0 },
         "minimum_severity": { "enum": ["Critical", "High", "Medium", "Low"] },
         "agent_minimum_severity": { "enum": ["Critical", "High", "Medium", "Low"] },
-        "review_source": { "enum": ["pr", "local"] }
+        "review_source": { "enum": ["pr", "local"] },
+        "review_path_spec": { "type": "string" }
       }
     },
     "plan": {
       "type": "object",
       "additionalProperties": false,
-      "required": ["skill_id", "leaf_count", "leaf_ids"],
+      "required": ["skill_id", "leaf_count", "leaf_ids", "omitted_leaf_ids"],
       "properties": {
         "skill_id": { "const": "al-code-review" },
         "leaf_count": { "type": "integer", "minimum": 1 },
         "leaf_ids": {
           "type": "array",
           "minItems": 1,
+          "uniqueItems": true,
+          "items": { "type": "string", "minLength": 1 }
+        },
+        "omitted_leaf_ids": {
+          "type": "array",
           "uniqueItems": true,
           "items": { "type": "string", "minLength": 1 }
         }

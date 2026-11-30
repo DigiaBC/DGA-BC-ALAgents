@@ -6,7 +6,7 @@
     "name": "Business Central",
     "email": "bc-abs-integration@microsoft.com"
   },
-  "repository": "https://github.com/microsoft/BC-ALAgents",
+  "repository": "https://github.com/DigiaBC/DGA-BC-ALAgents",
   "license": "MIT",
   "keywords": [
     "bc",

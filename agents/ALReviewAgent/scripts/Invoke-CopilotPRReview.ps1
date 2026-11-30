@@ -60,6 +60,9 @@
         COPILOT_REVIEW_LEAF_MODEL            - model for leaf processes (defaults in review.yml)
         COPILOT_REVIEW_LEAF_EXECUTION        - serial|parallel (default serial)
         COPILOT_REVIEW_MAX_LEAF_CONCURRENCY  - positive concurrency bound for parallel mode
+        COPILOT_REVIEW_AUTO_SELECT_SKILLS    - true|false: prune zero-signal feature-gated leaves
+        COPILOT_REVIEW_MAX_TOTAL_TOKENS      - completed-leaf launch budget; 0 is unlimited
+        COPILOT_REVIEW_MAX_AI_CREDITS        - completed-leaf launch budget; 0 is unlimited
         MINIMUM_SEVERITY                     - Critical | High | Medium | Low (default: Medium)
         AGENT_MINIMUM_SEVERITY               - severity floor applied only to agent findings
                                                (findings BCQuality knowledge does not back).
@@ -158,6 +161,22 @@ if ($LeafExecution -notin @('serial', 'parallel')) {
 $MaxLeafConcurrency = [int]($env:COPILOT_REVIEW_MAX_LEAF_CONCURRENCY ?? 4)
 if ($MaxLeafConcurrency -lt 1) {
     throw 'COPILOT_REVIEW_MAX_LEAF_CONCURRENCY must be a positive integer.'
+}
+$AutoSelectSkillsRaw = (($env:COPILOT_REVIEW_AUTO_SELECT_SKILLS ?? 'false') + '').Trim().ToLowerInvariant()
+$AutoSelectSkills = @('1','true','yes','on') -contains $AutoSelectSkillsRaw
+$MaxTotalTokens = [long]($env:COPILOT_REVIEW_MAX_TOTAL_TOKENS ?? 0)
+if ($MaxTotalTokens -lt 0) {
+    throw 'COPILOT_REVIEW_MAX_TOTAL_TOKENS must be zero (unlimited) or a positive integer.'
+}
+$maxAiCreditsText = (($env:COPILOT_REVIEW_MAX_AI_CREDITS ?? '0') + '').Trim()
+try {
+    $MaxAiCredits = [decimal]::Parse($maxAiCreditsText, [Globalization.CultureInfo]::InvariantCulture)
+}
+catch {
+    throw "COPILOT_REVIEW_MAX_AI_CREDITS must be a non-negative number (got '$maxAiCreditsText')."
+}
+if ($MaxAiCredits -lt 0) {
+    throw 'COPILOT_REVIEW_MAX_AI_CREDITS must be zero (unlimited) or a positive number.'
 }
 $RequireLeafModel = $true
 $MinimumSeverity  = $env:MINIMUM_SEVERITY ?? 'Medium'
@@ -282,6 +301,7 @@ $script:LastCopilotInvocationMetrics = $null
 $script:CurrentCopilotInvocationStartedAt = $null
 $script:ReviewProcessTelemetry = [System.Collections.Generic.List[object]]::new()
 $script:ReviewPlanIds = @()
+$script:BudgetOmittedLeafReviews = @()
 $script:ReviewPlanSourceSnapshot = ''
 $script:ReviewRunCompletedAt = $null
 $script:CopilotExecutable = $null
@@ -1371,6 +1391,37 @@ function Build-TaskContext {
         'disabled-skills'  = @($cfg['disabled-skills'])
     }
 
+    function Add-AutomaticallyDisabledSkills {
+        param([Parameter(Mandatory)][AllowEmptyCollection()][string[]] $ChangedFiles)
+
+        if (-not $AutoSelectSkills) { return @() }
+
+        $content = [Text.StringBuilder]::new()
+        foreach ($path in @($ChangedFiles | Where-Object { $_ -match '\.al$' })) {
+            $fullPath = Join-Path $AnalysisWorkspace $path
+            if (Test-Path -LiteralPath $fullPath -PathType Leaf) {
+                [void]$content.AppendLine([IO.File]::ReadAllText($fullPath))
+            }
+        }
+        $source = $content.ToString()
+        $signals = [ordered]@{
+            'microsoft/skills/review/al-telemetry-review.md' = 'Session\.LogMessage|FeatureTelemetry|LogMessage|TelemetryScope|LogUptake|LogUsage'
+            'microsoft/skills/review/al-query-review.md' = '(?m)^\s*query\s+\d+\s+'
+            'microsoft/skills/review/al-web-services-review.md' = 'PageType\s*=\s*API|EntitySetName|ODataKeyFields|WebService|TenantWebService|APIPublisher'
+            'microsoft/skills/review/al-testing-review.md' = 'Subtype\s*=\s*Test|\[Test\]|TestPage|\bAssert\.'
+            'microsoft/skills/review/al-events-review.md' = 'IntegrationEvent|BusinessEvent|EventSubscriber'
+            'microsoft/skills/review/al-interfaces-review.md' = '(?m)^\s*interface\s+\d+\s+|\bimplements\b'
+        }
+        $disabled = @($signals.Keys | Where-Object { $source -notmatch $signals[$_] })
+        if ($disabled.Count -eq 0) { return @() }
+
+        $cfg = Get-BCQualityConfigCached
+        $cfg['disabled-skills'] = @((@($cfg['disabled-skills']) + @($disabled)) | Select-Object -Unique)
+        $names = @($disabled | ForEach-Object { ($_ -replace '^microsoft/skills/review/al-', '') -replace '-review\.md$', '' })
+        Write-LogPhaseDetail "Automatic skill selection skipped $($disabled.Count) zero-signal domain(s): $($names -join ', ')."
+        return $disabled
+    }
+
     foreach ($dim in @('technologies', 'countries', 'application-area', 'bc-version')) {
         if ($taskCtx -is [hashtable] -and $taskCtx.ContainsKey($dim) -and $null -ne $taskCtx[$dim]) {
             $val = $taskCtx[$dim]
@@ -2269,7 +2320,7 @@ function Save-ReviewRunManifest {
         completed_at = if ($null -ne $script:ReviewRunCompletedAt) { $script:ReviewRunCompletedAt.ToString('o') } else { $null }
         failure_reason = if ($FailureReason) { $FailureReason } else { $null }
         engine = [pscustomobject][ordered]@{
-            repository = 'microsoft/BC-ALAgents'
+            repository = 'DigiaBC/DGA-BC-ALAgents'
             commit = $engineSha
             agent_version = $AgentVersion
         }
@@ -2283,15 +2334,20 @@ function Save-ReviewRunManifest {
             leaf_model = $LeafModel
             leaf_execution = $LeafExecution
             max_leaf_concurrency = $MaxLeafConcurrency
+            auto_select_skills = $AutoSelectSkills
+            max_total_tokens = $MaxTotalTokens
+            max_ai_credits = $MaxAiCredits
             cli_timeout_minutes = $CopilotCliTimeoutMinutes
             minimum_severity = $MinimumSeverity
             agent_minimum_severity = $AgentMinimumSeverity
             review_source = $ReviewSource
+            review_path_spec = $ReviewPathSpec
         }
         plan = [pscustomobject][ordered]@{
             skill_id = 'al-code-review'
             leaf_count = @($script:ReviewPlanIds).Count
             leaf_ids = @($script:ReviewPlanIds)
+            omitted_leaf_ids = @($script:BudgetOmittedLeafReviews | ForEach-Object { [string]$_.Leaf.id })
         }
         processes = $orderedProcesses
     }
@@ -2672,7 +2728,7 @@ function New-FindingsReportRoleSchemas {
     $sourceId = [string]$shared['$id']
     $leaf = & $readShared
     foreach ($field in $rootOnlyFields) { $leaf['properties'].Remove($field) }
-    $leaf['$id'] = 'https://github.com/microsoft/BC-ALAgents/agents/ALReviewAgent/findings-report.leaf.schema.json'
+    $leaf['$id'] = 'https://github.com/DigiaBC/DGA-BC-ALAgents/agents/ALReviewAgent/findings-report.leaf.schema.json'
     $leaf['title'] = 'BCQuality findings report (review leaf role)'
     $leaf['$comment'] = "Derived by BC-ALAgents from $sourceId. Leaf reports cannot contain the super-skill-only fields sub-results or skipped-sub-skills."
     $boundedLocation = $null
@@ -2742,7 +2798,7 @@ function New-FindingsReportRoleSchemas {
     }
 
     $root = & $readShared
-    $root['$id'] = 'https://github.com/microsoft/BC-ALAgents/agents/ALReviewAgent/findings-report.root.schema.json'
+    $root['$id'] = 'https://github.com/DigiaBC/DGA-BC-ALAgents/agents/ALReviewAgent/findings-report.root.schema.json'
     $root['title'] = 'BCQuality findings report (review root role)'
     $root['$comment'] = "Derived by BC-ALAgents from $sourceId. The root report requires sub-results, and each entry must satisfy the leaf contract in definitions.$leafDefinitionName."
     $root['required'] = [object[]](@($root['required']) + 'sub-results')
@@ -2990,10 +3046,34 @@ function Invoke-DeterministicLeafReviews {
     $results = @{}
     $failedLeaves = [System.Collections.Generic.List[object]]::new()
     $script:FailedLeafReviews = @()
+    $script:BudgetOmittedLeafReviews = @()
 
     try {
         while ($pending.Count -gt 0 -or $active.Count -gt 0) {
             while ($pending.Count -gt 0 -and $active.Count -lt $limit) {
+                $leafTelemetry = @($script:ReviewProcessTelemetry | Where-Object { $_.role -eq 'leaf' -and $null -ne $_.metrics })
+                $usedTokens = [long](($leafTelemetry | ForEach-Object { [long]$_.metrics.total_tokens } | Measure-Object -Sum).Sum ?? 0)
+                if ($MaxAiCredits -gt 0 -and @($leafTelemetry | Where-Object { $null -eq $_.metrics.ai_credits }).Count -gt 0) {
+                    throw 'Cannot enforce COPILOT_REVIEW_MAX_AI_CREDITS because completed leaf telemetry omitted AI-credit usage.'
+                }
+                $usedCredits = [decimal](($leafTelemetry | ForEach-Object { [decimal]$_.metrics.ai_credits } | Measure-Object -Sum).Sum ?? 0)
+                $budgetReason = if ($MaxTotalTokens -gt 0 -and $usedTokens -ge $MaxTotalTokens) {
+                    "token budget reached ($usedTokens/$MaxTotalTokens)"
+                }
+                elseif ($MaxAiCredits -gt 0 -and $usedCredits -ge $MaxAiCredits) {
+                    "AI-credit budget reached ($usedCredits/$MaxAiCredits)"
+                }
+                else { $null }
+                if ($budgetReason) {
+                    $omitted = [System.Collections.Generic.List[object]]::new()
+                    while ($pending.Count -gt 0) {
+                        $omitted.Add([pscustomobject]@{ Leaf = $pending.Dequeue(); Reason = $budgetReason }) | Out-Null
+                    }
+                    $script:BudgetOmittedLeafReviews = @($omitted)
+                    Write-LogNotice 'Leaf launch budget reached' "Stopped launching additional leaves: $budgetReason. $($omitted.Count) leaf/leaves omitted."
+                    Save-ReviewRunManifest -Status running
+                    break
+                }
                 $leaf = $pending.Dequeue()
                 $workDir = Join-Path $leafRoot ('{0:D2}-{1}' -f $leaf.ordinal, $leaf.id)
                 $prompt = New-LeafReviewPrompt -Leaf $leaf -WorkDir $workDir
@@ -3065,7 +3145,8 @@ function Invoke-DeterministicLeafReviews {
 function Build-ConsolidationPrompt {
     param(
         [Parameter(Mandatory)][object[]] $LeafResults,
-        [object[]] $FailedLeaves = @()
+        [object[]] $FailedLeaves = @(),
+        [object[]] $OmittedLeaves = @()
     )
 
     $reviewRoot = ($ReviewDataRoot -replace '\\', '/')
@@ -3076,6 +3157,13 @@ function Build-ConsolidationPrompt {
     $failedList = if (@($FailedLeaves).Count -gt 0) {
         (@($FailedLeaves) | ForEach-Object {
             "- $($_.Leaf.id): failed before a usable findings-report was available; reason: $($_.Reason)"
+        }) -join "`n"
+    } else {
+        '- none'
+    }
+    $omittedList = if (@($OmittedLeaves).Count -gt 0) {
+        (@($OmittedLeaves) | ForEach-Object {
+            "- $($_.Leaf.id): $($_.Reason)"
         }) -join "`n"
     } else {
         '- none'
@@ -3096,6 +3184,9 @@ $reportList
 Leaf processes that failed without a usable report:
 $failedList
 
+Leaf processes omitted by the configured launch budget:
+$omittedList
+
 Sanitized target repository snapshot: $reviewRoot
 Complete review diff: ./$ReviewDiffFileName
 
@@ -3109,7 +3200,8 @@ than inventing sub-results for leaves that were not executed. For every failed
 leaf listed above, include a sub-result in the declared plan order with that
 skill, outcome 'failed', zero findings, and the failure reason. Do not invent
 findings or references for a failed leaf. Failed leaves are distinct from
-skipped-sub-skills.
+skipped-sub-skills. Record every budget-omitted leaf in skipped-sub-skills with
+reason "configuration"; do not invent a sub-result for it.
 
 Do not invoke child agents, Task tools, or leaf skills; those executions are
 complete. Do not omit, retry, or replace any leaf report.
@@ -5233,6 +5325,7 @@ $modelDisplay = if ($CopilotModel) {
 }
 Write-LogPhaseDetail "Model:     $modelDisplay"
 Write-LogPhaseDetail "Leaves:    $LeafModel ($LeafExecution, max concurrency $MaxLeafConcurrency)"
+Write-LogPhaseDetail "Budgets:   tokens=$MaxTotalTokens, AI credits=$MaxAiCredits (0 = unlimited)"
 if ($script:ObservedCopilotCliVersion) {
     Write-LogPhaseDetail "Copilot CLI: requested $CopilotCliVersion; startup-probed $script:ObservedCopilotCliVersion ($($script:CopilotCliCompatibility.otel_cli_version) OTel CLI version)"
 }
@@ -5283,6 +5376,7 @@ if ($ReviewPhase -ne 'post') {
     Set-Content -LiteralPath $changedFilesManifest -Value $changedFileNames -Encoding UTF8
     Write-LogPhaseDetail "Changed-file manifest written to $changedFilesManifest"
     Initialize-FindingsConsumerContext -SourcePaths $changedFileNames
+    $null = Add-AutomaticallyDisabledSkills -ChangedFiles $changedFileNames
 
     # Shared object index: pre-compute the AL object inventory ONCE so leaf
     # sub-skills can locate objects without each re-grepping the whole tree
@@ -5357,7 +5451,8 @@ if ($ReviewPhase -ne 'post') {
     Write-LogPhaseDetail "$($leafResults.Count) leaf process(es) produced usable reports; $(@($script:FailedLeafReviews).Count) failed. Starting root consolidation on $CopilotModel."
     $prompt = Build-ConsolidationPrompt `
         -LeafResults $leafResults `
-        -FailedLeaves $script:FailedLeafReviews
+        -FailedLeaves $script:FailedLeafReviews `
+        -OmittedLeaves $script:BudgetOmittedLeafReviews
     foreach ($relativePath in @('.github', '.agents', '.claude', 'AGENTS.md', 'CLAUDE.md', 'GEMINI.md')) {
         $candidate = Join-Path $AgentWorkDir $relativePath
         if (Test-Path -LiteralPath $candidate) {
@@ -5423,7 +5518,9 @@ if ($ReviewPhase -ne 'post') {
     }
 
     try {
-        $consolidatedReport = Assert-ConsolidatedReport -ReportText $output -Plan $leafPlan
+        $omittedIds = @($script:BudgetOmittedLeafReviews | ForEach-Object { [string]$_.Leaf.id })
+        $executedLeafPlan = @($leafPlan | Where-Object { [string]$_.id -notin $omittedIds })
+        $consolidatedReport = Assert-ConsolidatedReport -ReportText $output -Plan $executedLeafPlan
     }
     catch {
         $rootFailure = $_

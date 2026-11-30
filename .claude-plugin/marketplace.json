@@ -7,7 +7,7 @@
   "metadata": {
     "description": "BC AL review agent - local AL/BC code review skill packaged with its reviewer engine",
     "version": "0.1.0",
-    "repository": "https://github.com/microsoft/BC-ALAgents"
+    "repository": "https://github.com/DigiaBC/DGA-BC-ALAgents"
   },
   "plugins": [
     {

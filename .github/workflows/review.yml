@@ -3,7 +3,7 @@ name: BC PR Review (reusable)
 # Reusable Business Central pull-request review workflow.
 #
 # A consuming repository (e.g. microsoft/BCApps, or a partner fork) calls this
-# via `uses: microsoft/BC-ALReviewAgent/.github/workflows/review.yml@<sha>`
+# via `uses: DigiaBC/DGA-BC-ALAgents/.github/workflows/review.yml@<sha>`
 # and passes the PR coordinates plus a pointer to its own policy config. The
 # consumer owns *policy* (which BCQuality repo/ref/layers/skills, severity
 # thresholds); this engine owns *mechanism* (clone+filter BCQuality, run the
@@ -50,6 +50,21 @@ on:
         default: main
       config_path:
         description: Path to the consumer's bcquality.config.yaml, relative to the target repo root. Empty uses the engine default baseline.
+        type: string
+        required: false
+        default: ''
+      review_path_spec:
+        description: Optional semicolon-separated Git pathspecs used to scope the reviewed diff.
+        type: string
+        required: false
+        default: ''
+      review_drafts:
+        description: Run reviews for draft pull requests.
+        type: boolean
+        required: false
+        default: false
+      required_label:
+        description: Optional pull-request label required before a review is started.
         type: string
         required: false
         default: ''
@@ -115,12 +130,27 @@ on:
         description: Run deterministic leaf processes serially or with bounded parallelism.
         type: string
         required: false
-        default: serial
+        default: parallel
       max_leaf_concurrency:
         description: Maximum simultaneous leaf processes when leaf_execution is parallel.
         type: string
         required: false
         default: '4'
+      auto_select_skills:
+        description: Skip feature-gated review leaves when changed AL files contain no relevant signal.
+        type: boolean
+        required: false
+        default: true
+      max_total_tokens:
+        description: Stop launching additional leaves after completed leaves reach this token count. Zero is unlimited.
+        type: string
+        required: false
+        default: '0'
+      max_ai_credits:
+        description: Stop launching additional leaves after completed leaves reach this AI-credit count. Zero is unlimited.
+        type: string
+        required: false
+        default: '0'
       minimum_severity:
         type: string
         required: false
@@ -177,7 +207,11 @@ on:
 
 env:
   FORCE_JAVASCRIPT_ACTIONS_TO_NODE24: true
-  ENGINE_REPO: microsoft/BC-ALReviewAgent
+  ENGINE_REPO: DigiaBC/DGA-BC-ALAgents
+
+concurrency:
+  group: bc-al-review-${{ inputs.target_repo || github.repository }}-${{ inputs.pr_number || github.event.workflow_run.pull_requests[0].number || github.event.workflow_run.head_sha }}
+  cancel-in-progress: true
 
 jobs:
   resolve:
@@ -192,6 +226,7 @@ jobs:
       pr_number: ${{ steps.pr.outputs.number }}
       head_sha: ${{ steps.pr.outputs.head_sha }}
       base_ref: ${{ steps.pr.outputs.base_ref }}
+      should_review: ${{ steps.pr.outputs.should_review }}
     steps:
       - name: Resolve PR details
         id: pr
@@ -201,6 +236,8 @@ jobs:
           IN_HEAD_SHA: ${{ inputs.head_sha }}
           IN_BASE_REF: ${{ inputs.base_ref }}
           TARGET_REPO: ${{ inputs.target_repo || github.repository }}
+          REVIEW_DRAFTS: ${{ inputs.review_drafts }}
+          REQUIRED_LABEL: ${{ inputs.required_label }}
           # Untrusted workflow_run fields (esp. head_branch/head owner from a
           # fork) are passed as env DATA, never inlined into the script below,
           # to prevent script injection via crafted branch names.
@@ -210,25 +247,23 @@ jobs:
           WR_HEAD_BRANCH: ${{ github.event.workflow_run.head_branch }}
           WR_BASE_BRANCH: ${{ github.event.workflow_run.pull_requests[0].base.ref }}
         run: |
-          # Bypass: if the caller supplied explicit coordinates, trust them.
-          if ($env:IN_PR_NUMBER -and $env:IN_HEAD_SHA -and $env:IN_BASE_REF) {
-            "number=$($env:IN_PR_NUMBER)" >> $env:GITHUB_OUTPUT
-            "head_sha=$($env:IN_HEAD_SHA)" >> $env:GITHUB_OUTPUT
-            "base_ref=$($env:IN_BASE_REF)" >> $env:GITHUB_OUTPUT
-            Write-Host "Using caller-supplied PR coordinates (#$($env:IN_PR_NUMBER))."
-            exit 0
-          }
-
-          # Fallback: derive from the caller's workflow_run payload.
           $headers = @{
             Accept = 'application/vnd.github+json'
             Authorization = "Bearer $env:GITHUB_TOKEN"
             'User-Agent' = 'bc-pr-reviewer'
           }
 
-          $expectedHeadSha = $env:WR_HEAD_SHA
+          if ($env:IN_PR_NUMBER -and $env:IN_HEAD_SHA -and $env:IN_BASE_REF) {
+            $prNumber = $env:IN_PR_NUMBER
+            $expectedHeadSha = $env:IN_HEAD_SHA
+            Write-Host "Using caller-supplied PR coordinates (#$($env:IN_PR_NUMBER))."
+          }
+          else {
+            # Fallback: derive from the caller's workflow_run payload.
+            $expectedHeadSha = $env:WR_HEAD_SHA
+            $prNumber = $env:WR_PR_NUMBER
+          }
 
-          $prNumber = $env:WR_PR_NUMBER
           if (-not $prNumber) {
             $headOwner = $env:WR_HEAD_OWNER
             $headBranch = $env:WR_HEAD_BRANCH
@@ -268,13 +303,26 @@ jobs:
             throw 'Resolved PR head SHA does not match workflow_run head SHA.'
           }
 
+          $requiredLabel = $env:REQUIRED_LABEL.Trim()
+          $labels = @($pr.labels | ForEach-Object { [string]$_.name })
+          if ($pr.draft -and $env:REVIEW_DRAFTS -ne 'true') {
+            Write-Host "Skipping draft pull request #$($pr.number)."
+            "should_review=false" >> $env:GITHUB_OUTPUT
+          }
+          elseif ($requiredLabel -and $labels -notcontains $requiredLabel) {
+            Write-Host "Skipping pull request #$($pr.number): required label '$requiredLabel' is absent."
+            "should_review=false" >> $env:GITHUB_OUTPUT
+          }
+          else {
+            "should_review=true" >> $env:GITHUB_OUTPUT
+          }
           "number=$($pr.number)" >> $env:GITHUB_OUTPUT
           "head_sha=$($pr.head.sha)" >> $env:GITHUB_OUTPUT
           "base_ref=$($pr.base.ref)" >> $env:GITHUB_OUTPUT
 
   review:
     needs: resolve
-    if: ${{ needs.resolve.outputs.pr_number != '' && needs.resolve.outputs.head_sha != '' }}
+    if: ${{ needs.resolve.outputs.should_review == 'true' && needs.resolve.outputs.pr_number != '' && needs.resolve.outputs.head_sha != '' }}
     runs-on: ubuntu-latest
     permissions:
       contents: read
@@ -412,12 +460,16 @@ jobs:
           COPILOT_REVIEW_LEAF_MODEL: ${{ inputs.copilot_leaf_model }}
           COPILOT_REVIEW_LEAF_EXECUTION: ${{ inputs.leaf_execution }}
           COPILOT_REVIEW_MAX_LEAF_CONCURRENCY: ${{ inputs.max_leaf_concurrency }}
+          COPILOT_REVIEW_AUTO_SELECT_SKILLS: ${{ inputs.auto_select_skills }}
+          COPILOT_REVIEW_MAX_TOTAL_TOKENS: ${{ inputs.max_total_tokens }}
+          COPILOT_REVIEW_MAX_AI_CREDITS: ${{ inputs.max_ai_credits }}
           MINIMUM_SEVERITY: ${{ inputs.minimum_severity }}
           AGENT_MINIMUM_SEVERITY: ${{ inputs.agent_minimum_severity || inputs.minimum_severity }}
           MAX_FINDINGS_PER_DOMAIN: ${{ inputs.max_findings_per_domain }}
           COPILOT_REVIEW_FAIL_ON_PARSE_ERROR: ${{ inputs.fail_on_parse_error }}
           COPILOT_REVIEW_EMBED_DIFF: ${{ inputs.embed_diff }}
           COPILOT_REVIEW_CLI_TIMEOUT_MINUTES: ${{ inputs.cli_timeout_minutes }}
+          REVIEW_PATH_SPEC: ${{ inputs.review_path_spec }}
           COPILOT_REVIEW_AGENT_LABEL: ${{ inputs.agent_label }}
           COPILOT_REVIEW_AGENT_VERSION: ${{ inputs.agent_version }}
           COPILOT_REVIEW_AGENT_RELEASE_DATE: ${{ inputs.agent_release_date }}
@@ -506,6 +558,7 @@ jobs:
           COPILOT_REVIEW_AGENT_VERSION: ${{ inputs.agent_version }}
           COPILOT_REVIEW_AGENT_RELEASE_DATE: ${{ inputs.agent_release_date }}
           COPILOT_REVIEW_AGENT_RELEASE_VERSION: ${{ inputs.agent_release_version }}
+          REVIEW_PATH_SPEC: ${{ inputs.review_path_spec }}
           BASE_BRANCH: ${{ needs.resolve.outputs.base_ref }}
         run: |
           & "${{ github.workspace }}/engine/agents/ALReviewAgent/scripts/Invoke-CopilotPRReview.ps1"

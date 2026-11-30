@@ -889,6 +889,10 @@ Describe 'Deterministic leaf orchestration contract' {
         $script:CopilotExecutable = 'C:\tools\copilot.exe'
         $LeafExecution = 'serial'
         $MaxLeafConcurrency = 4
+        $AutoSelectSkills = $false
+        $MaxTotalTokens = 0
+        $MaxAiCredits = [decimal]0
+        $ReviewPathSpec = ''
         $CopilotCliTimeoutMinutes = 30
         $MinimumSeverity = 'Low'
         $AgentMinimumSeverity = 'Low'
@@ -905,6 +909,7 @@ Describe 'Deterministic leaf orchestration contract' {
         $script:CopilotOtelMalformedRecords = 0
         $script:FailedLeafReviews = @()
         $script:ReviewProcessTelemetry = [System.Collections.Generic.List[object]]::new()
+        $script:BudgetOmittedLeafReviews = @()
         $script:ReviewRunCompletedAt = $null
         $script:ObservedCopilotCliVersion = '1.0.83'
         $script:CopilotCliCompatibility = [pscustomobject]@{
@@ -1011,6 +1016,7 @@ Describe 'Deterministic leaf orchestration contract' {
             malformed_records = 0
             cli_version = '1.0.83'
             total_tokens = 12
+            ai_credits = 0.5
         }
 
         Mock Save-CopilotRunMetrics { $script:TestLeafMetrics }
@@ -1519,6 +1525,7 @@ Describe 'Deterministic leaf orchestration contract' {
             skill = @{ id = 'al-security-review' }
             findings = @()
         }
+
         $script:TestLeafReports['al-style-review'] = @{
             skill = @{ id = 'al-style-review' }
             findings = @()
@@ -1549,6 +1556,43 @@ Describe 'Deterministic leaf orchestration contract' {
         ($manifest.processes | Where-Object status -eq 'failed').skill_id | Should -Be 'al-style-review'
         ($manifest.processes | Where-Object status -eq 'failed').failure_reason |
             Should -Match 'Required properties.*reference'
+    }
+
+    It 'stops launching leaves after the completed-leaf token budget is reached' {
+        $MaxTotalTokens = 10
+        $plan = @(Get-ReviewLeafPlan)
+        foreach ($leaf in $plan) {
+            $script:TestLeafReports[$leaf.id] = @{
+                skill = @{ id = $leaf.id }
+                findings = @()
+                suppressed = @()
+            }
+        }
+
+        $results = @(Invoke-DeterministicLeafReviews -Plan $plan)
+
+        $results.Count | Should -Be 1
+        $results[0].Leaf.id | Should -Be 'al-security-review'
+        $script:BudgetOmittedLeafReviews.Count | Should -Be 1
+        $script:BudgetOmittedLeafReviews[0].Leaf.id | Should -Be 'al-style-review'
+        $script:BudgetOmittedLeafReviews[0].Reason | Should -Match 'token budget reached'
+        Should -Invoke Start-LeafCopilotProcess -Times 1 -Exactly
+        $manifest = Get-Content (Join-Path $ReviewOutputDir '_run-manifest.json') -Raw | ConvertFrom-Json
+        $manifest.plan.omitted_leaf_ids | Should -Be @('al-style-review')
+    }
+
+    It 'automatically disables only zero-signal feature-gated skills' {
+        $AutoSelectSkills = $true
+        $sourcePath = Join-Path $AnalysisWorkspace 'src/CustomerQuery.al'
+        New-Item -ItemType Directory -Path (Split-Path $sourcePath) -Force | Out-Null
+        Set-Content -LiteralPath $sourcePath -Value 'query 50100 CustomerQuery { elements { } }'
+
+        $disabled = @(Add-AutomaticallyDisabledSkills -ChangedFiles @('src/CustomerQuery.al'))
+
+        $disabled | Should -Not -Contain 'microsoft/skills/review/al-query-review.md'
+        $disabled | Should -Contain 'microsoft/skills/review/al-testing-review.md'
+        $script:BCQualityConfigCache['disabled-skills'] |
+            Should -Contain 'microsoft/skills/review/al-testing-review.md'
     }
 
     It 'fails before root consolidation when every leaf report is unusable' {
@@ -1703,6 +1747,7 @@ Describe 'Deterministic leaf orchestration contract' {
                 malformed_records = 0
                 cli_version = '1.0.83'
                 total_tokens = 12
+                ai_credits = 0.5
             }
             ErrorPattern = "*required model 'gpt-5.4'*"
         },
@@ -1903,10 +1948,14 @@ Describe 'Deterministic leaf orchestration contract' {
             'leaf_model',
             'leaf_execution',
             'max_leaf_concurrency',
+            'auto_select_skills',
+            'max_total_tokens',
+            'max_ai_credits',
             'cli_timeout_minutes',
             'minimum_severity',
             'agent_minimum_severity',
-            'review_source'
+            'review_source',
+            'review_path_spec'
         )
         $manifest.configuration.PSObject.Properties.Match('requested_copilot_cli_version').Count |
             Should -Be 0
@@ -1914,6 +1963,7 @@ Describe 'Deterministic leaf orchestration contract' {
         $manifest.configuration.leaf_execution | Should -Be 'serial'
         $manifest.bcquality.commit | Should -Be $BCQualitySha
         $manifest.plan.leaf_ids | Should -Be @('al-security-review')
+        @($manifest.plan.omitted_leaf_ids).Count | Should -Be 0
         $manifest.processes[0].requested_model | Should -Be 'gpt-5.4'
         $manifest.processes[0].report_path | Should -Be 'leaf-results/01-security/_review-report.json'
     }
