@@ -4564,6 +4564,69 @@ function Build-ReferenceLink {
     return "[$path]($url)"
 }
 
+function Get-ReviewUsageSummary {
+    param([Parameter(Mandatory)][string] $OutputDir)
+
+    $metricsPath = Join-Path $OutputDir '_run-metrics.json'
+    if (-not (Test-Path -LiteralPath $metricsPath -PathType Leaf)) {
+        return $null
+    }
+
+    try {
+        $totalMetrics = Get-Content -LiteralPath $metricsPath -Raw -ErrorAction Stop |
+            ConvertFrom-Json -ErrorAction Stop
+    }
+    catch {
+        Write-Warning "Could not read review usage metrics from '$metricsPath': $($_.Exception.Message)"
+        return $null
+    }
+
+    $leafTokens = $null
+    $rootTokens = $null
+    $manifestPath = Join-Path $OutputDir '_run-manifest.json'
+    if (Test-Path -LiteralPath $manifestPath -PathType Leaf) {
+        try {
+            $manifest = Get-Content -LiteralPath $manifestPath -Raw -ErrorAction Stop |
+                ConvertFrom-Json -ErrorAction Stop
+            foreach ($role in @('leaf', 'root')) {
+                $tokenValues = @(
+                    $manifest.processes |
+                        Where-Object { $_.role -eq $role -and $null -ne $_.metrics } |
+                        ForEach-Object { Get-ObjectPropertyValue -InputObject $_.metrics -Name 'total_tokens' } |
+                        Where-Object { $null -ne $_ }
+                )
+                if ($tokenValues.Count -eq 0) { continue }
+                $tokenTotal = ($tokenValues | Measure-Object -Sum).Sum
+                if ($role -eq 'leaf') {
+                    $leafTokens = $tokenTotal
+                } else {
+                    $rootTokens = $tokenTotal
+                }
+            }
+        }
+        catch {
+            Write-Warning "Could not read per-process review usage from '$manifestPath': $($_.Exception.Message)"
+        }
+    }
+
+    return [pscustomobject][ordered]@{
+        total_tokens = Get-ObjectPropertyValue -InputObject $totalMetrics -Name 'total_tokens'
+        leaf_tokens = $leafTokens
+        root_tokens = $rootTokens
+    }
+}
+
+function Format-ReviewTokenCount {
+    param([object] $Value)
+
+    if ($null -eq $Value) { return $null }
+    return [string]::Format(
+        [Globalization.CultureInfo]::InvariantCulture,
+        '{0:N0}',
+        [long]$Value
+    )
+}
+
 function ConvertTo-LaTexText {
     param([string] $Value)
 
@@ -4957,7 +5020,8 @@ function Build-SummaryBody {
         [object[]] $Suppressed,
         [object[]] $SkippedSubSkills,
         [object[]] $FailedSubSkills,
-        [object] $FilterReport
+        [object] $FilterReport,
+        [object] $UsageSummary
     )
 
     $lines = [System.Collections.Generic.List[string]]::new()
@@ -5052,6 +5116,18 @@ function Build-SummaryBody {
         }
         foreach ($k in ($byReason.Keys | Sort-Object)) {
             $lines.Add("- $k : $($byReason[$k]) file(s)") | Out-Null
+        }
+    }
+
+    if ($UsageSummary -and $null -ne $UsageSummary.total_tokens) {
+        $lines.Add('') | Out-Null
+        $totalTokens = Format-ReviewTokenCount -Value $UsageSummary.total_tokens
+        $leafTokens = Format-ReviewTokenCount -Value $UsageSummary.leaf_tokens
+        $rootTokens = Format-ReviewTokenCount -Value $UsageSummary.root_tokens
+        if ($leafTokens -and $rootTokens) {
+            $lines.Add("Tokens used: **$totalTokens** total ($leafTokens leaf, $rootTokens root).") | Out-Null
+        } else {
+            $lines.Add("Tokens used: **$totalTokens** total.") | Out-Null
         }
     }
 
@@ -5654,7 +5730,8 @@ $summaryBody = Build-SummaryBody `
     -Suppressed $report.Suppressed `
     -SkippedSubSkills $report.SkippedSubSkills `
     -FailedSubSkills $report.FailedSubSkills `
-    -FilterReport $script:FilterReport
+    -FilterReport $script:FilterReport `
+    -UsageSummary (Get-ReviewUsageSummary -OutputDir $ReviewOutputDir)
 
 if ($PostSummaryComment) {
     Upsert-SummaryComment -Body $summaryBody

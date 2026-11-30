@@ -854,6 +854,20 @@ Describe 'Domain rendering safety' {
         $body | Should -Match '\| al-error-handling-review \| Leaf report failed schema validation\. \|'
     }
 
+    It 'renders total token usage with leaf and root totals on one line' {
+        $usage = [pscustomobject]@{
+            leaf_tokens = 135000
+            root_tokens = 25500
+            total_tokens = 160500
+        }
+
+        $body = Build-SummaryBody -Outcome completed -OutcomeReason '' -DomainSummary @{} `
+            -Suppressed @() -SkippedSubSkills @() -FailedSubSkills @() `
+            -FilterReport $null -UsageSummary $usage
+
+        $body | Should -Match 'Tokens used: \*\*160,500\*\* total \(135,000 leaf, 25,500 root\)\.'
+    }
+
     It 'uses a bounded fallback when a failed sub-skill has no report explanation' {
         $body = Build-SummaryBody -Outcome partial -OutcomeReason '' -DomainSummary @{} `
             -Suppressed @() -SkippedSubSkills @() `

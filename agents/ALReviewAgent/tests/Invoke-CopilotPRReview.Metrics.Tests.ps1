@@ -30,6 +30,7 @@ BeforeAll {
         'Remove-CopilotOtelFile',
         'Read-CopilotOtelFile',
         'Save-CopilotRunMetrics',
+        'Get-ReviewUsageSummary',
         'Assert-RequestedLeafModelObserved',
         'Save-CurrentCopilotRunMetrics',
         'Complete-CopilotProcess',
@@ -323,6 +324,51 @@ Describe 'ConvertFrom-CopilotOtelJsonLines' {
 }
 
 Describe 'Copilot metrics artifact lifecycle' {
+    It 'builds leaf, root, and authoritative total token usage' {
+        $outputDir = Join-Path $TestDrive 'usage-summary'
+        New-Item -ItemType Directory -Path $outputDir -Force | Out-Null
+        @{
+            prompt_tokens = 150
+            cached_tokens = 90
+            completion_tokens = 30
+            reasoning_tokens = 8
+            total_tokens = 180
+            ai_credits = 2.5
+        } | ConvertTo-Json | Set-Content -LiteralPath (Join-Path $outputDir '_run-metrics.json')
+        @{
+            processes = @(
+                @{
+                    role = 'leaf'
+                    metrics = @{
+                        prompt_tokens = 100
+                        cached_tokens = 70
+                        completion_tokens = 20
+                        reasoning_tokens = 5
+                        total_tokens = 120
+                        ai_credits = 1.25
+                    }
+                },
+                @{
+                    role = 'root'
+                    metrics = @{
+                        prompt_tokens = 50
+                        cached_tokens = 20
+                        completion_tokens = 10
+                        reasoning_tokens = 3
+                        total_tokens = 60
+                        ai_credits = 1.25
+                    }
+                }
+            )
+        } | ConvertTo-Json -Depth 6 | Set-Content -LiteralPath (Join-Path $outputDir '_run-manifest.json')
+
+        $summary = Get-ReviewUsageSummary -OutputDir $outputDir
+
+        $summary.leaf_tokens | Should -Be 120
+        $summary.root_tokens | Should -Be 60
+        $summary.total_tokens | Should -Be 180
+    }
+
     It 'harvests OTel JSONL into the versioned output artifact' {
         $otelPath = Join-Path $TestDrive '_copilot-otel.jsonl'
         $outputDir = Join-Path $TestDrive 'harvest-output'

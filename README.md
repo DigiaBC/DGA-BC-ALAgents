@@ -94,6 +94,7 @@ check out the same engine version.
 | `auto_select_skills` | `true` | Skips feature-gated leaves when changed AL files contain no relevant signal. |
 | `max_total_tokens` | `0` | Stops launching additional leaves once completed leaves reach the token budget; zero is unlimited. |
 | `max_ai_credits` | `0` | Stops launching additional leaves once completed leaves reach the AI-credit budget; zero is unlimited. |
+| `post_summary` | `false` | Posts the overview comment with findings and total token usage split by leaf and root. |
 
 The token and AI-credit limits are launch budgets, not provider-side hard
 limits. Leaves that are already running finish, so parallel execution can

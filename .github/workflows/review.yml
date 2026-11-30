@@ -164,7 +164,7 @@ on:
         required: false
         default: '25'
       post_summary:
-        description: Post the single overview summary comment. Off by default so only inline findings are posted.
+        description: Post the overview summary comment, including total token usage split by leaf and root. Off by default.
         type: string
         required: false
         default: 'false'
