@@ -1065,6 +1065,7 @@ Describe 'Deterministic leaf orchestration contract' {
 
         $plan.id | Should -Be @('al-style-review')
         $plan.ordinal | Should -Be 2
+        $plan.plan_index | Should -Be 1
     }
 
     It 'pins a leaf process to one skill and forbids child-agent delegation' {

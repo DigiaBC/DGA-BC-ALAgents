@@ -2419,6 +2419,7 @@ function Get-ReviewLeafPlan {
     $enabledLayers = @($cfg['enabled-layers'])
     $plan = [System.Collections.Generic.List[object]]::new()
     $ordinal = 0
+    $planIndex = 0
     foreach ($path in @($superSkill[0].subSkills)) {
         $ordinal++
         $normalized = (([string]$path) -replace '\\', '/').Trim()
@@ -2440,8 +2441,10 @@ function Get-ReviewLeafPlan {
             throw "Enabled review leaf is missing from the filtered BCQuality checkout: '$normalized'."
         }
 
+        $planIndex++
         $plan.Add([pscustomobject]@{
             ordinal = $ordinal
+            plan_index = $planIndex
             id = [string]$skill.id
             path = $normalized
             version = [int]$skill.version
@@ -2983,7 +2986,7 @@ function Receive-LeafCopilotProcess {
             Set-Content -LiteralPath $reportPath -Value $accepted.Text -Encoding UTF8
         }
 
-        Write-LogPhaseDetail "Leaf $($State.Leaf.ordinal)/$($State.Leaf.id) completed: $(@($reportObject.findings).Count) finding(s), $($leafMetrics.total_tokens) token(s)."
+        Write-LogPhaseDetail "Leaf $($State.Leaf.plan_index)/$($script:ReviewPlanIds.Count) ($($State.Leaf.id)) completed: $(@($reportObject.findings).Count) finding(s), $($leafMetrics.total_tokens) token(s)."
         $completedAt = [DateTime]::UtcNow
         Add-ReviewProcessTelemetry `
             -Role leaf `
@@ -3077,7 +3080,7 @@ function Invoke-DeterministicLeafReviews {
                 $leaf = $pending.Dequeue()
                 $workDir = Join-Path $leafRoot ('{0:D2}-{1}' -f $leaf.ordinal, $leaf.id)
                 $prompt = New-LeafReviewPrompt -Leaf $leaf -WorkDir $workDir
-                Write-LogPhaseDetail "Starting leaf $($leaf.ordinal)/$($Plan.Count): $($leaf.id) on $LeafModel."
+                Write-LogPhaseDetail "Starting leaf $($leaf.plan_index)/$($Plan.Count): $($leaf.id) on $LeafModel."
                 $leafStart = [DateTime]::UtcNow
                 try {
                     $active.Add((Start-LeafCopilotProcess -Leaf $leaf -WorkDir $workDir -Prompt $prompt)) | Out-Null
