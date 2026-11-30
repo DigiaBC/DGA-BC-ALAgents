@@ -1391,37 +1391,6 @@ function Build-TaskContext {
         'disabled-skills'  = @($cfg['disabled-skills'])
     }
 
-    function Add-AutomaticallyDisabledSkills {
-        param([Parameter(Mandatory)][AllowEmptyCollection()][string[]] $ChangedFiles)
-
-        if (-not $AutoSelectSkills) { return @() }
-
-        $content = [Text.StringBuilder]::new()
-        foreach ($path in @($ChangedFiles | Where-Object { $_ -match '\.al$' })) {
-            $fullPath = Join-Path $AnalysisWorkspace $path
-            if (Test-Path -LiteralPath $fullPath -PathType Leaf) {
-                [void]$content.AppendLine([IO.File]::ReadAllText($fullPath))
-            }
-        }
-        $source = $content.ToString()
-        $signals = [ordered]@{
-            'microsoft/skills/review/al-telemetry-review.md' = 'Session\.LogMessage|FeatureTelemetry|LogMessage|TelemetryScope|LogUptake|LogUsage'
-            'microsoft/skills/review/al-query-review.md' = '(?m)^\s*query\s+\d+\s+'
-            'microsoft/skills/review/al-web-services-review.md' = 'PageType\s*=\s*API|EntitySetName|ODataKeyFields|WebService|TenantWebService|APIPublisher'
-            'microsoft/skills/review/al-testing-review.md' = 'Subtype\s*=\s*Test|\[Test\]|TestPage|\bAssert\.'
-            'microsoft/skills/review/al-events-review.md' = 'IntegrationEvent|BusinessEvent|EventSubscriber'
-            'microsoft/skills/review/al-interfaces-review.md' = '(?m)^\s*interface\s+\d+\s+|\bimplements\b'
-        }
-        $disabled = @($signals.Keys | Where-Object { $source -notmatch $signals[$_] })
-        if ($disabled.Count -eq 0) { return @() }
-
-        $cfg = Get-BCQualityConfigCached
-        $cfg['disabled-skills'] = @((@($cfg['disabled-skills']) + @($disabled)) | Select-Object -Unique)
-        $names = @($disabled | ForEach-Object { ($_ -replace '^microsoft/skills/review/al-', '') -replace '-review\.md$', '' })
-        Write-LogPhaseDetail "Automatic skill selection skipped $($disabled.Count) zero-signal domain(s): $($names -join ', ')."
-        return $disabled
-    }
-
     foreach ($dim in @('technologies', 'countries', 'application-area', 'bc-version')) {
         if ($taskCtx -is [hashtable] -and $taskCtx.ContainsKey($dim) -and $null -ne $taskCtx[$dim]) {
             $val = $taskCtx[$dim]
@@ -1430,6 +1399,37 @@ function Build-TaskContext {
     }
 
     return $context
+}
+
+function Add-AutomaticallyDisabledSkills {
+    param([Parameter(Mandatory)][AllowEmptyCollection()][string[]] $ChangedFiles)
+
+    if (-not $AutoSelectSkills) { return @() }
+
+    $content = [Text.StringBuilder]::new()
+    foreach ($path in @($ChangedFiles | Where-Object { $_ -match '\.al$' })) {
+        $fullPath = Join-Path $AnalysisWorkspace $path
+        if (Test-Path -LiteralPath $fullPath -PathType Leaf) {
+            [void]$content.AppendLine([IO.File]::ReadAllText($fullPath))
+        }
+    }
+    $source = $content.ToString()
+    $signals = [ordered]@{
+        'microsoft/skills/review/al-telemetry-review.md' = 'Session\.LogMessage|FeatureTelemetry|LogMessage|TelemetryScope|LogUptake|LogUsage'
+        'microsoft/skills/review/al-query-review.md' = '(?m)^\s*query\s+\d+\s+'
+        'microsoft/skills/review/al-web-services-review.md' = 'PageType\s*=\s*API|EntitySetName|ODataKeyFields|WebService|TenantWebService|APIPublisher'
+        'microsoft/skills/review/al-testing-review.md' = 'Subtype\s*=\s*Test|\[Test\]|TestPage|\bAssert\.'
+        'microsoft/skills/review/al-events-review.md' = 'IntegrationEvent|BusinessEvent|EventSubscriber'
+        'microsoft/skills/review/al-interfaces-review.md' = '(?m)^\s*interface\s+\d+\s+|\bimplements\b'
+    }
+    $disabled = @($signals.Keys | Where-Object { $source -notmatch $signals[$_] })
+    if ($disabled.Count -eq 0) { return @() }
+
+    $cfg = Get-BCQualityConfigCached
+    $cfg['disabled-skills'] = @((@($cfg['disabled-skills']) + @($disabled)) | Select-Object -Unique)
+    $names = @($disabled | ForEach-Object { ($_ -replace '^microsoft/skills/review/al-', '') -replace '-review\.md$', '' })
+    Write-LogPhaseDetail "Automatic skill selection skipped $($disabled.Count) zero-signal domain(s): $($names -join ', ')."
+    return $disabled
 }
 
 function Save-TaskContext {

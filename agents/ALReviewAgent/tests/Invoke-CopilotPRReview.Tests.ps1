@@ -1051,6 +1051,11 @@ Describe 'Deterministic leaf orchestration contract' {
         $plan.ordinal | Should -Be @(1, 2)
     }
 
+    It 'exposes automatic skill selection as a top-level function' {
+        Get-Command Add-AutomaticallyDisabledSkills -CommandType Function |
+            Should -Not -BeNullOrEmpty
+    }
+
     It 'removes configured disabled leaves without reordering the remainder' {
         $script:BCQualityConfigCache['disabled-skills'] = @(
             'microsoft/skills/review/al-security-review.md'
