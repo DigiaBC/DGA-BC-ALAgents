@@ -367,6 +367,9 @@ Describe 'Copilot metrics artifact lifecycle' {
         $summary.leaf_tokens | Should -Be 120
         $summary.root_tokens | Should -Be 60
         $summary.total_tokens | Should -Be 180
+        $summary.cached_percentage | Should -Be 60
+        $summary.ai_credit_low | Should -Be 1.2
+        $summary.ai_credit_high | Should -Be 3.8
     }
 
     It 'harvests OTel JSONL into the versioned output artifact' {

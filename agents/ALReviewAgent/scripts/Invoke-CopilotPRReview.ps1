@@ -4630,10 +4630,35 @@ function Get-ReviewUsageSummary {
         }
     }
 
+    $promptTokens = Get-ObjectPropertyValue -InputObject $totalMetrics -Name 'prompt_tokens'
+    $cachedTokens = Get-ObjectPropertyValue -InputObject $totalMetrics -Name 'cached_tokens'
+    $cachedPercentage = if (
+        $null -ne $promptTokens -and
+        [long]$promptTokens -gt 0 -and
+        $null -ne $cachedTokens
+    ) {
+        [math]::Round(([double]$cachedTokens / [double]$promptTokens) * 100, 1)
+    } else {
+        $null
+    }
+
+    $aiCredits = Get-ObjectPropertyValue -InputObject $totalMetrics -Name 'ai_credits'
+    $aiCreditLow = $null
+    $aiCreditHigh = $null
+    if ($null -ne $aiCredits) {
+        # Present a deliberately broad range rather than implying that
+        # telemetry is an exact billing statement.
+        $aiCreditLow = [math]::Floor(([double]$aiCredits * 0.5) * 10) / 10
+        $aiCreditHigh = [math]::Ceiling(([double]$aiCredits * 1.5) * 10) / 10
+    }
+
     return [pscustomobject][ordered]@{
         total_tokens = Get-ObjectPropertyValue -InputObject $totalMetrics -Name 'total_tokens'
         leaf_tokens = $leafTokens
         root_tokens = $rootTokens
+        cached_percentage = $cachedPercentage
+        ai_credit_low = $aiCreditLow
+        ai_credit_high = $aiCreditHigh
     }
 }
 
@@ -4645,6 +4670,17 @@ function Format-ReviewTokenCount {
         [Globalization.CultureInfo]::InvariantCulture,
         '{0:N0}',
         [long]$Value
+    )
+}
+
+function Format-ReviewDecimal {
+    param([object] $Value)
+
+    if ($null -eq $Value) { return $null }
+    return [string]::Format(
+        [Globalization.CultureInfo]::InvariantCulture,
+        '{0:0.#}',
+        [double]$Value
     )
 }
 
@@ -5220,11 +5256,26 @@ function Build-SummaryBody {
         $totalTokens = Format-ReviewTokenCount -Value $UsageSummary.total_tokens
         $leafTokens = Format-ReviewTokenCount -Value $UsageSummary.leaf_tokens
         $rootTokens = Format-ReviewTokenCount -Value $UsageSummary.root_tokens
+        $details = [System.Collections.Generic.List[string]]::new()
         if ($leafTokens -and $rootTokens) {
-            $lines.Add("Tokens used: **$totalTokens** total ($leafTokens leaf, $rootTokens root).") | Out-Null
-        } else {
-            $lines.Add("Tokens used: **$totalTokens** total.") | Out-Null
+            $details.Add("$leafTokens leaf, $rootTokens root") | Out-Null
         }
+        $cachedPercentage = Format-ReviewDecimal -Value $UsageSummary.cached_percentage
+        if ($cachedPercentage) {
+            $details.Add("$cachedPercentage% of input cached") | Out-Null
+        }
+        $usageLine = "Tokens used: **$totalTokens** total"
+        if ($details.Count -gt 0) {
+            $usageLine += " ($($details -join '; '))"
+        }
+        $usageLine += '.'
+
+        $aiCreditLow = Format-ReviewDecimal -Value $UsageSummary.ai_credit_low
+        $aiCreditHigh = Format-ReviewDecimal -Value $UsageSummary.ai_credit_high
+        if ($aiCreditLow -and $aiCreditHigh) {
+            $usageLine += " Estimated AI credits: **$aiCreditLow–$aiCreditHigh**."
+        }
+        $lines.Add($usageLine) | Out-Null
     }
 
     $lines.Add('') | Out-Null

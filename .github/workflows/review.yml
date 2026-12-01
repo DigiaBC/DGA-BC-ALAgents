@@ -164,7 +164,7 @@ on:
         required: false
         default: '25'
       post_summary:
-        description: Post the overview summary comment, including total token usage split by leaf and root. Off by default.
+        description: Post the overview summary with token usage, cache percentage, and estimated AI-credit range. Off by default.
         type: string
         required: false
         default: 'false'

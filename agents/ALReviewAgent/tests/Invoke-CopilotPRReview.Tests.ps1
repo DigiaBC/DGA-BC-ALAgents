@@ -976,13 +976,16 @@ Describe 'Domain rendering safety' {
             leaf_tokens = 135000
             root_tokens = 25500
             total_tokens = 160500
+            cached_percentage = 75.4
+            ai_credit_low = 10
+            ai_credit_high = 30
         }
 
         $body = Build-SummaryBody -Outcome completed -OutcomeReason '' -DomainSummary @{} `
             -Suppressed @() -SkippedSubSkills @() -FailedSubSkills @() `
             -FilterReport $null -UsageSummary $usage
 
-        $body | Should -Match 'Tokens used: \*\*160,500\*\* total \(135,000 leaf, 25,500 root\)\.'
+        $body | Should -Match 'Tokens used: \*\*160,500\*\* total \(135,000 leaf, 25,500 root; 75\.4% of input cached\)\. Estimated AI credits: \*\*10–30\*\*\.'
     }
 
     It 'uses a bounded fallback when a failed sub-skill has no report explanation' {
