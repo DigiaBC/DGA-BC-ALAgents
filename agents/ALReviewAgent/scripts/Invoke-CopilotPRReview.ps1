@@ -4500,6 +4500,27 @@ function Get-AgentFindingMetadata {
     return "<!-- agent_finding: false -->"
 }
 
+function Get-FallbackSourceKey {
+    param(
+        [string] $Path,
+        [int] $Line
+    )
+
+    $normalizedPath = (($Path ?? '') -replace '\\', '/').TrimStart('/')
+    $bytes = [System.Text.Encoding]::UTF8.GetBytes($normalizedPath)
+    $encodedPath = [Convert]::ToBase64String($bytes).TrimEnd('=').Replace('+', '-').Replace('/', '_')
+    return "${encodedPath}:$Line"
+}
+
+function Get-AgentFallbackSourceMetadata {
+    param(
+        [string] $Path,
+        [int] $Line
+    )
+
+    return "<!-- agent_fallback_source: $(Get-FallbackSourceKey -Path $Path -Line $Line) -->"
+}
+
 function Get-AgentMetadataBlock {
     param([string] $Domain, [bool] $IsAgentFinding = $false)
     return @(
@@ -4843,6 +4864,63 @@ function Get-ExistingCommentKeys {
     return [pscustomobject]@{ Keys = $keys; Locations = $locations; SourceKeys = $sourceKeys }
 }
 
+function Get-FallbackCommentContentKey {
+    param([string] $Body)
+
+    $normalized = $Body ?? ''
+    $normalized = [regex]::Replace($normalized, '(?s)<!--.*?-->', ' ')
+    $normalized = [regex]::Replace($normalized, '(?m)^\s*\$.*\$\s*$', ' ')
+    $normalized = [regex]::Replace($normalized, '(?s)<sub>.*?</sub>', ' ')
+    $normalized = [regex]::Replace(
+        $normalized,
+        '(?m)^\s*_(?:Line mapping was unavailable|Posting this finding as an issue comment).*?_\s*$',
+        ' '
+    )
+    $normalized = [regex]::Replace($normalized, '\s+', ' ').Trim()
+    if (-not $normalized) { return '' }
+
+    $bytes = [System.Text.Encoding]::UTF8.GetBytes($normalized)
+    $sha256 = [System.Security.Cryptography.SHA256]::Create()
+    try {
+        $hash = $sha256.ComputeHash($bytes)
+    }
+    finally {
+        $sha256.Dispose()
+    }
+    return (($hash | ForEach-Object { $_.ToString('x2') }) -join '')
+}
+
+function Get-ExistingFallbackCommentKeys {
+    param([string] $Domain)
+
+    $sourceKeys = [System.Collections.Generic.HashSet[string]]::new()
+    $legacyContentKeys = [System.Collections.Generic.HashSet[string]]::new()
+    $targetExactKey = ConvertTo-DomainMetadataKey -Domain $Domain
+    $targetLegacyKey = ConvertTo-LegacyDomainKey -Domain $Domain
+
+    foreach ($comment in (Get-IssueComments)) {
+        $body = $comment.body ?? ''
+        if ($body -match [regex]::Escape($SummaryMarker)) { continue }
+        $commentMetadata = Get-CommentDomainMetadataKey -Body $body
+        if ($null -eq $commentMetadata) { continue }
+        $matchesDomain = if ($commentMetadata.Kind -ceq 'Exact') {
+            $commentMetadata.Key -ceq $targetExactKey
+        } else {
+            $commentMetadata.Key -ceq $targetLegacyKey
+        }
+        if (-not $matchesDomain) { continue }
+
+        if ($body -match '<!-- agent_fallback_source:\s*([A-Za-z0-9_-]+:\d+)\s*-->') {
+            $sourceKeys.Add($Matches[1]) | Out-Null
+            continue
+        }
+        $contentKey = Get-FallbackCommentContentKey -Body $body
+        if ($contentKey) { $legacyContentKeys.Add($contentKey) | Out-Null }
+    }
+
+    return [pscustomobject]@{ SourceKeys = $sourceKeys; LegacyContentKeys = $legacyContentKeys }
+}
+
 function Test-NearDuplicateLocation {
     param(
         [System.Collections.Generic.List[object]] $ExistingLocations,
@@ -4874,9 +4952,14 @@ function Post-Findings {
     $existingKeys = $existing.Keys
     $existingLocations = $existing.Locations
     $existingSourceKeys = $existing.SourceKeys
+    $existingFallback = Get-ExistingFallbackCommentKeys -Domain $Domain
+    $existingFallbackSourceKeys = $existingFallback.SourceKeys
+    $existingLegacyFallbackContentKeys = $existingFallback.LegacyContentKeys
     if ($null -eq $existingKeys) { $existingKeys = [System.Collections.Generic.HashSet[string]]::new() }
     if ($null -eq $existingLocations) { $existingLocations = [System.Collections.Generic.List[object]]::new() }
     if ($null -eq $existingSourceKeys) { $existingSourceKeys = [System.Collections.Generic.HashSet[string]]::new() }
+    if ($null -eq $existingFallbackSourceKeys) { $existingFallbackSourceKeys = [System.Collections.Generic.HashSet[string]]::new() }
+    if ($null -eq $existingLegacyFallbackContentKeys) { $existingLegacyFallbackContentKeys = [System.Collections.Generic.HashSet[string]]::new() }
 
     foreach ($finding in ($Findings | Sort-Object @{Expression = { $SeverityOrder[$_.severity] }}, filePath, lineNumber)) {
         $filePath   = ($finding.filePath -replace '^/', '') -replace '\\', '/'
@@ -4959,6 +5042,15 @@ function Post-Findings {
         if ($locationInferred) { $body = Add-CommentNotice -Body $body -Notice "<!-- agent_source_line: $lineNumber -->" }
         $otherRegionsNotice = Format-OtherRegionsNotice -Finding $finding
         if ($otherRegionsNotice) { $body = Add-CommentNotice -Body $body -Notice $otherRegionsNotice }
+        $fallbackSourceKey = Get-FallbackSourceKey -Path $filePath -Line $lineNumber
+        $fallbackContentKey = Get-FallbackCommentContentKey -Body $body
+        if (
+            $existingFallbackSourceKeys.Contains($fallbackSourceKey) -or
+            ($fallbackContentKey -and $existingLegacyFallbackContentKeys.Contains($fallbackContentKey))
+        ) {
+            Write-Host "Skipping duplicate fallback $Domain finding at $($filePath):$lineNumber"
+            continue
+        }
 
         try {
             if ($location) {
@@ -4971,15 +5063,19 @@ function Post-Findings {
                 }
                 $postedInline++
             } else {
-                $fallbackBody = Add-CommentNotice -Body $body -Notice '_Line mapping was unavailable, so this was posted as an issue comment._'
+                $fallbackBaseBody = Add-CommentNotice -Body $body -Notice (Get-AgentFallbackSourceMetadata -Path $filePath -Line $lineNumber)
+                $fallbackBody = Add-CommentNotice -Body $fallbackBaseBody -Notice '_Line mapping was unavailable, so this was posted as an issue comment._'
                 $null = New-IssueComment -Body $fallbackBody
+                $existingFallbackSourceKeys.Add($fallbackSourceKey) | Out-Null
                 $postedFallback++
             }
             Start-Sleep -Seconds $CommentDelay
         } catch {
             Write-Warning "Failed to post review comment for $filePath`:$lineNumber : $_"
-            $fallbackBody = Add-CommentNotice -Body $body -Notice '_Posting this finding as an issue comment because inline comment placement failed._'
+            $fallbackBaseBody = Add-CommentNotice -Body $body -Notice (Get-AgentFallbackSourceMetadata -Path $filePath -Line $lineNumber)
+            $fallbackBody = Add-CommentNotice -Body $fallbackBaseBody -Notice '_Posting this finding as an issue comment because inline comment placement failed._'
             $null = New-IssueComment -Body $fallbackBody
+            $existingFallbackSourceKeys.Add($fallbackSourceKey) | Out-Null
             $postedFallback++
         }
     }

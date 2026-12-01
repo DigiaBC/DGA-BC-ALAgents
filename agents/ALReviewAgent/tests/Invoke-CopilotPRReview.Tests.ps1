@@ -223,6 +223,123 @@ Describe 'Inferred location deduplication' {
     }
 }
 
+Describe 'Fallback issue-comment deduplication' {
+    BeforeEach {
+        $script:FallbackDomain = 'AppSource'
+        $script:FallbackBody = "Missing permission set.`n$(Get-AgentDomainMetadata -Domain $script:FallbackDomain)"
+        Mock Get-ReviewComments { @() }
+        Mock Get-IssueComments { @() }
+        Mock Test-GlobMatch { $true }
+        Mock Build-CommentBody { $script:FallbackBody }
+        Mock New-IssueComment {}
+        Mock Start-Sleep {}
+    }
+
+    It 'reads stable source metadata from fallback issue comments' {
+        $sourceMetadata = Get-AgentFallbackSourceMetadata -Path 'src/PrintNode.al' -Line 66
+        Mock Get-IssueComments {
+            @([pscustomobject]@{
+                body = "$script:FallbackBody`n$sourceMetadata"
+            })
+        }
+
+        $existing = Get-ExistingFallbackCommentKeys -Domain $script:FallbackDomain
+
+        $existing.SourceKeys.Contains(
+            (Get-FallbackSourceKey -Path 'src/PrintNode.al' -Line 66)
+        ) | Should -BeTrue
+    }
+
+    It 'skips a legacy fallback issue comment with matching content' {
+        Mock Get-IssueComments {
+            @([pscustomobject]@{
+                body = "$script:FallbackBody`n_Line mapping was unavailable, so this was posted as an issue comment._"
+            })
+        }
+        $finding = [pscustomobject]@{
+            domain = $script:FallbackDomain
+            severity = 'High'
+            filePath = 'src/PrintNode.al'
+            lineNumber = 66
+            suggestedCode = ''
+        }
+
+        $result = Post-Findings -Domain $script:FallbackDomain -Findings @($finding) `
+            -LineMaps @{} -ChangedFileSet @{ 'src/PrintNode.al' = $true }
+
+        $result.fallback | Should -Be 0
+        Should -Invoke New-IssueComment -Times 0 -Exactly
+    }
+
+    It 'skips a fallback issue comment with matching source metadata even when wording changed' {
+        $sourceMetadata = Get-AgentFallbackSourceMetadata -Path 'src/PrintNode.al' -Line 66
+        Mock Get-IssueComments {
+            @([pscustomobject]@{
+                body = "Earlier wording.`n$(Get-AgentDomainMetadata -Domain $script:FallbackDomain)`n$sourceMetadata"
+            })
+        }
+        $finding = [pscustomobject]@{
+            domain = $script:FallbackDomain
+            severity = 'High'
+            filePath = 'src/PrintNode.al'
+            lineNumber = 66
+            suggestedCode = ''
+        }
+
+        $result = Post-Findings -Domain $script:FallbackDomain -Findings @($finding) `
+            -LineMaps @{} -ChangedFileSet @{ 'src/PrintNode.al' = $true }
+
+        $result.fallback | Should -Be 0
+        Should -Invoke New-IssueComment -Times 0 -Exactly
+    }
+
+    It 'adds stable source metadata when posting a fallback issue comment' {
+        $script:PostedFallbackBody = ''
+        Mock New-IssueComment {
+            $script:PostedFallbackBody = $Body
+        }
+        $finding = [pscustomobject]@{
+            domain = $script:FallbackDomain
+            severity = 'High'
+            filePath = 'src/PrintNode.al'
+            lineNumber = 66
+            suggestedCode = ''
+        }
+
+        $result = Post-Findings -Domain $script:FallbackDomain -Findings @($finding) `
+            -LineMaps @{} -ChangedFileSet @{ 'src/PrintNode.al' = $true }
+
+        $result.fallback | Should -Be 1
+        $script:PostedFallbackBody | Should -Match '<!-- agent_fallback_source: [A-Za-z0-9_-]+:66 -->'
+        Should -Invoke New-IssueComment -Times 1 -Exactly
+    }
+
+    It 'posts identical wording at different source locations' {
+        $findings = @(
+            [pscustomobject]@{
+                domain = $script:FallbackDomain
+                severity = 'High'
+                filePath = 'src/PrintNode.al'
+                lineNumber = 66
+                suggestedCode = ''
+            },
+            [pscustomobject]@{
+                domain = $script:FallbackDomain
+                severity = 'High'
+                filePath = 'src/PrintNode.al'
+                lineNumber = 67
+                suggestedCode = ''
+            }
+        )
+
+        $result = Post-Findings -Domain $script:FallbackDomain -Findings $findings `
+            -LineMaps @{} -ChangedFileSet @{ 'src/PrintNode.al' = $true }
+
+        $result.fallback | Should -Be 2
+        Should -Invoke New-IssueComment -Times 2 -Exactly
+    }
+}
+
 Describe 'Resolve-FindingDomain' {
     It 'prefers the explicit lowercase domain over the legacy map' {
         $finding = [pscustomobject]@{
